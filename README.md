@@ -1,8 +1,8 @@
 # slurm-healthcheck
 
-A pre-flight health check for Nvidia GPU nodes, run before a large multi-node training job.
-Each job takes about four minutes, and the result is an `#SBATCH --exclude=` line for the nodes that fail
-the checks (see [Configuration](#configuration)).
+Distributed training only runs as fast as the slowest rank. This health check job helps identify problematic nodes in less than 10 minutes.
+
+The result is an `#SBATCH --exclude=` line for the nodes that fail the checks.
 
 ## Configuration
 
@@ -11,37 +11,36 @@ the checks (see [Configuration](#configuration)).
 | [healthcheck/config.py](healthcheck/config.py) | thresholds, `homogeneity` keys, DCGM tests, NCCL timeouts, `/tmp` test size | next job; thresholds also on `report <run>` |
 | [slurm/templates/*.sh](slurm/templates/) | `#SBATCH` options, including the GPU and count (`--gpus-per-node`) | next job; `report` grades that chip |
 | [slurm/scripts/.*.env](slurm/scripts/) | modules, nccl-tests version, CUDA arch | after `setup` |
-| `healthcheck.py` options | which nodes, how they're grouped into jobs, `--exclude-on` | per command, see [Running](#running) |
+| `healthcheck.py` options | which nodes, how they're grouped into jobs, `--exclude-on` | per command, see [Usage](#usage) |
 
 Jobs import the code from this checkout, so an edit to `healthcheck/config.py` also reaches jobs that are still
 queued. Run `setup` again after changing `uv.lock`, `.python-version` or `slurm/scripts/.{drac|mila|lynx}.env`.
 
-## Setup
+## Usage
 
-Build on the login node, which can reach git and PyPI. Each healthcheck job skips DCGM when `dcgmi` is missing, when
-it is older than `dcgm.min_version`, or when no hostengine answers and `nv-hostengine` is missing. It skips NCCL when `srun --mpi=list` offers neither
-`pmix` nor `pmi2`.
+Setup builds on the login node, which can reach git and PyPI. Anything already built is skipped.
 
 ```bash
 uv run healthcheck.py setup               # nccl-tests, read-test files, venv
 ```
-Anything already built is skipped.
 
-## Running
-
-`run` submits and returns. A job takes at least 9 minutes; run `report` when it finishes.
+`run` submits and returns; run `report` when it finishes. A job takes about 7-8 minutes at the default
+settings ([Node Power Limit](#node-power-limit)).
 
 ```bash
 uv run healthcheck.py run                                      # one job across all eligible nodes
+uv run healthcheck.py run --any 2                              # one job on any 2 free nodes picked by Slurm
 uv run healthcheck.py run --job-per switch                     # one job per leaf switch
 uv run healthcheck.py run --job-per node --nodes rg31601       # one job per node, here a single node
 uv run healthcheck.py run --switches ihpc316u25                # only nodes under these leaf switches
-uv run healthcheck.py run --any 2                              # one job on any 2 free nodes picked by Slurm
 uv run healthcheck.py run --dependency afterok:12345           # sbatch --dependency for every job of the run
 
 uv run healthcheck.py report $SCRATCH/slurm-healthcheck/results/<job_id>                         # re-evaluate a finished run
 uv run healthcheck.py report --exclude-on fail,warn $SCRATCH/slurm-healthcheck/results/<job_id>  # also exclude nodes that only warn
 ```
+
+A job skips DCGM when `dcgmi` is missing or older than `dcgm.min_version`, or when no hostengine answers and
+`nv-hostengine` is missing. It skips NCCL when `srun --mpi=list` offers neither `pmix` nor `pmi2`.
 
 The job template's `#SBATCH` lines also decide the eligible nodes: exactly `gpu:<--gpus-per-node>` in
 `sinfo %G` (so no MIG or partial-GPU nodes), all the `--constraint` features, in the `--partition` if set, and in
@@ -50,16 +49,15 @@ so `--job-per switch` fails.
 
 `--job-per` also decides what the NCCL group and alltoall tests cover, since they run across all of a job's nodes
 when it has more than two: every node with `cluster` (the default), one leaf switch with `switch`, and none with
-`node`; with `--any N`, the N nodes Slurm picks, on whichever switches they are. Their time grows with the job, up
-to `nccl.<kind>.timeout_s`.
+`node`; with `--any N`, the N nodes Slurm picks. Their time grows with the job, up to `nccl.<kind>.timeout_s`.
 
 ## What a job checks
 Each node runs three phases:
 
 1. **Phase A**, all steps run in parallel; the job's time limit caps them:
-   - **sysinfo**: GPU, NIC, NUMA, software, BIOS, and CPU power. The NUMA layout goes to `<run>/numa/<host>.json`.
-   - **scratch**: `$SCRATCH` read; `scratch.enabled: false` skips it, and `setup` skips its files too.
-   - **local_tmp**: `/tmp` free space and write/read, and SMART health (usually root-only).
+   - **sysinfo**: GPU, NIC, NUMA, software, BIOS, and CPU power.
+   - **scratch**: `$SCRATCH` read performance; `scratch.enabled: false` skips it, and `setup` skips its files too.
+   - **local_tmp**: `/tmp` free space and write/read, and SMART health.
    - **dcgm**: `dcgmi diag` with `dcgm.tests`, through the node's hostengine or one the job starts.
    - **cpu_load**: busy loops on `cpu_load.busy_frac` of each CPU package's CPUs until dcgm returns. Per package:
      - **throttle**: warns on any thermal throttling episode during the full load.
@@ -79,12 +77,10 @@ Each node runs three phases:
 ## Off by default
 Turn these on in `healthcheck/config.py`.
 
-- **project** (`project.enabled`): `$PROJECT` read, like scratch, with its own thresholds. `$PROJECT` is set in
-  `slurm/scripts/.drac.env` and `.mila.env`. `setup` and `run` need `$PROJECT` set; while this is off, `setup`
-  skips its files.
+- **project** (`project.enabled`): `$PROJECT` read, like scratch, with its own thresholds. `setup` and `run` need
+  `$PROJECT` set; while this is off, `setup` skips its files.
 - **alltoall** (`nccl.alltoall.enabled`): `alltoall_perf` on the same nodes as the group test, every rank sending
-  to every other. Its timeout is 600 s, so extend the template's `#SBATCH --time` first. Alone, with every other
-  NCCL test disabled, it runs from two nodes.
+  to every other. Its timeout is 600 s, so extend the template's `#SBATCH --time` first.
 
 The report fails a node when a check fails, when a step errors or times out, or when its result file is still
 empty after the job. It also compares the `homogeneity` keys across nodes and flags those that differ from the
@@ -113,12 +109,11 @@ results/<job_id>/
 A bad node slows both of its ring pairs, so in a larger run it fails `nccl.pair` with `2/2 slow pairs` while its
 neighbours only warn with `1/2`. Every NCCL kind fails below 0.9 of its median and warns below 0.95. On pairs the
 fail line is what counts as slow, and a pair between the two lines warns both nodes. Two nodes form a single pair, so
-a slow pair fails both with `1/1 slow pairs`. To
-tell which one is slow:
+a slow pair fails both with `1/1 slow pairs`. To tell which one is slow:
 
 1. Look at each node's own NCCL tests in the same report: a node that also fails `nccl.loopback` (its NIC alone) or
-   `nccl.intra`, or has a `homogeneity` finding on `nic.fabric[*].ports[*].rate` or a `nic.ports` finding, is the slow one. Their bandwidths are in
-   `groups/<job_id>.json`.
+   `nccl.intra`, or has a `homogeneity` finding on `nic.fabric[*].ports[*].rate` or a `nic.ports` finding, is the
+   slow one. Their bandwidths are in `groups/<job_id>.json`.
 2. If neither stands out, run the two again with a node that just passed (from a recent `include.sbatch`):
    ```bash
    uv run healthcheck.py run --job-per cluster --nodes rg21701,rg21702,rg31603
@@ -126,11 +121,10 @@ tell which one is slow:
    The three form a ring of three pairs, each node in two. The slow node is the one both slow pairs share; read the
    pairs' `peak_busbw` in `groups/<job_id>.json` (~40 GB/s when healthy). The report may not flag it: two of the
    three pairs are slow, so the median is too, and only `nccl.pair.min_busbw_GBps` still applies.
-3. NCCL debug logs, `logs/nccl/pair-<a>-<b>.<host>.<pid>.log`, hold each rank's NCCL setup at INFO (subsystems
-   INIT and NET) and any `WARN` naming the failing connection. Each channel line ends in its transport:
-   `via NET/IB/0/GDRDMA` is GPUDirect RDMA, and `via NET/IB/0` alone stages through host memory. `nccl.gdr` reports
-   the latter unless NCCL logged that the GPU is too far from its NIC (`GPU Direct RDMA Disabled ... (distance 9 >
-   6)`), as for 7 of the 8 GPUs sharing one NIC on a Lynx RTX node.
+3. NCCL debug logs, `logs/nccl/pair-<a>-<b>.<host>.<pid>.log`, hold each rank's NCCL setup and any `WARN` naming
+   the failing connection. A channel line ending `via NET/IB/0/GDRDMA` used GPUDirect RDMA; `via NET/IB/0` alone
+   staged through host memory, which `nccl.gdr` reports unless NCCL logged the GPU as too far from its NIC
+   (`GPU Direct RDMA Disabled ... (distance 9 > 6)`, as on 7 of the 8 GPUs behind one NIC on a Lynx RTX node).
 
 ## Node Power Limit
 cpu_load compares the CPU clock only while the GPUs are at full power, which dcgm's `targeted_power` test sets. The
@@ -141,8 +135,6 @@ default gives ~280 s, just over `cpu_load.min_full_power_s` (240 s). Throttling 
 | `targeted_power.test_duration` in `dcgm.parameters` | 260 | 600 |
 | `#SBATCH --time` in `slurm/templates/<cluster>.sh` | 00:15:00 | 00:20:00 |
 | job time, one node / a switch | ~7 / ~8 min | ~13 / ~15 min |
-
-The CPU clocks may drop without a throttle event. The `cpu_load.sag` compares each package with its own clock before the stress test.
 
 ## Tools Used
 
